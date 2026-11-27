@@ -19,6 +19,11 @@ from .schemas import (
     FirmwareOut,
     MissingErrorOut,
     MissingPrompt,
+    PackCreate,
+    PackBuildErrorOut,
+    PackOut,
+    PackPlayIn,
+    PackPlaybackOut,
     PlaybackOut,
     PlayRequest,
     TemplateCreate,
@@ -53,6 +58,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
             {"name": "templates", "description": "Draft, publish, withdraw, edit."},
             {"name": "firmwares", "description": "Register, configure, enable."},
             {"name": "playback", "description": "Resolve a prompt for a device."},
+            {"name": "packs", "description": "Build and replay self-contained offline packs."},
             {"name": "meta", "description": "Health and diagnostics."},
         ],
     )
@@ -238,6 +244,53 @@ def create_app(db_path: str | None = None) -> FastAPI:
     ) -> dict[str, Any]:
         values = payload.variables if payload is not None else {}
         result = service.play(database, firmware_id, prompt_no, values)
+        if result["fallback"]:
+            response.headers["X-Prompt-Fallback"] = "en->zh"
+        return result
+
+    # -- offline packs -----------------------------------------------------
+    @app.post(
+        "/api/packs",
+        response_model=PackOut,
+        status_code=status.HTTP_201_CREATED,
+        tags=["packs"],
+        summary="Build an offline pack from one committed catalogue snapshot",
+        description=(
+            "Selects one published template per must-play item, keeping as many "
+            "items as possible on their firmware's preferred language and, on a "
+            "tie, the fewest UTF-8 bytes of distinct sentence bodies. Identical "
+            "bodies are stored and counted once. Nothing is written to the "
+            "catalogue. If any item has no usable template the response is 409 "
+            "pack_missing_sentences listing them; if the optimum still exceeds "
+            "byte_limit it is 409 pack_too_large with required_bytes."
+        ),
+        responses={
+            409: {
+                "model": PackBuildErrorOut,
+                "description": "pack_missing_sentences or pack_too_large; no pack is returned",
+            },
+        },
+    )
+    def create_pack(payload: PackCreate) -> dict[str, Any]:
+        return service.create_pack(database, payload)
+
+    @app.post(
+        "/api/packs/play",
+        response_model=PackPlaybackOut,
+        tags=["packs"],
+        summary="Replay a sentence from a submitted pack (no catalogue access)",
+        description=(
+            "Renders the item identified by firmware_id and prompt_no using the "
+            "pack document itself and the submitted variable values. Later "
+            "edits, withdrawals or firmware reconfiguration do not affect it."
+        ),
+        responses={
+            404: {"model": ErrorOut, "description": "Pack has no such item"},
+            422: {"model": ErrorOut, "description": "Malformed pack or variable values"},
+        },
+    )
+    def play_pack(payload: PackPlayIn, response: Response) -> dict[str, Any]:
+        result = service.play_pack(payload)
         if result["fallback"]:
             response.headers["X-Prompt-Fallback"] = "en->zh"
         return result

@@ -13,16 +13,27 @@ observes a half-applied enable/withdraw, even when the two interleave.
 from __future__ import annotations
 
 import json
+import secrets
 import sqlite3
 from datetime import datetime, timezone
 from typing import Any, Iterable, Mapping, Sequence
 
-from . import domain
+from . import domain, pack
 from .db import read_tx, write_tx
 from .errors import ApiError
-from .schemas import FirmwareEnable, FirmwarePromptIn, TemplateCreate, TemplateUpdate
+from .schemas import FirmwareEnable, FirmwarePromptIn, PackCreate, TemplateCreate, TemplateUpdate
 
 LANG_LABEL = {"zh": "Chinese", "en": "English"}
+PACK_MISSING_REASONS = {
+    "firmware_not_found": "firmware not found",
+    "firmware_disabled": "firmware is not in use (disabled)",
+    "prompt_not_configured": "prompt is not configured on this firmware",
+    "template_not_found": "template not found",
+    "template_not_published": "template is not published",
+    "template_prompt_mismatch": "template belongs to a different prompt number",
+    "variables_unfillable": "template needs variables the firmware does not declare",
+    "language_not_allowed": "template language is not allowed for this item",
+}
 
 
 def utcnow() -> str:
@@ -542,3 +553,282 @@ def play(
             "template_id": chosen["id"],
             "text": domain.render(chosen["content"], rendered_values),
         }
+
+
+# ---------------------------------------------------------------------------
+# Offline packs
+# ---------------------------------------------------------------------------
+
+
+def _pack_rejection(
+    firmware_id: str,
+    prompt_no: str,
+    preference: str | None,
+    reason: str,
+    template_id: int | None = None,
+) -> dict[str, Any]:
+    return {
+        "template_id": template_id,
+        "reason": reason,
+        "message": PACK_MISSING_REASONS[reason],
+        "firmware_id": firmware_id,
+        "prompt_no": prompt_no,
+        "preference_lang": preference,
+    }
+
+
+def _item_rejection(
+    firmware_id: str,
+    prompt_no: str,
+    preference: str | None,
+    reasons: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """One missing-item entry: the item plus why each approved id failed."""
+    return {
+        "firmware_id": firmware_id,
+        "prompt_no": prompt_no,
+        "preference_lang": preference,
+        "reasons": reasons,
+    }
+
+
+def _resolve_pack_item(
+    conn: sqlite3.Connection, item: Any
+) -> tuple[pack.ItemSpec, list[pack.Candidate], list[dict[str, Any]], str | None]:
+    """Resolve one requested item against the committed catalogue.
+
+    Returns the item specification, its eligible candidates, the reasons any
+    approved template id cannot serve it, and the firmware's preferred language
+    (``None`` when the firmware/prompt is unknown).  A reason is fatal when no
+    candidate survives; otherwise the item can still be filled, and the skipped
+    ids are reported in the pack's warnings.
+    """
+    approved = list(dict.fromkeys(item.template_ids))
+    reasons: list[dict[str, Any]] = []
+
+    firmware = conn.execute(
+        "SELECT enabled FROM firmwares WHERE firmware_id = ?", (item.firmware_id,)
+    ).fetchone()
+    if firmware is None:
+        return (
+            pack.ItemSpec(item.firmware_id, item.prompt_no, "", ()),
+            [],
+            [
+                _pack_rejection(
+                    item.firmware_id, item.prompt_no, None, "firmware_not_found"
+                )
+            ],
+            None,
+        )
+    config = conn.execute(
+        """
+        SELECT lang, variables_json
+          FROM firmware_prompts
+         WHERE firmware_id = ? AND prompt_no = ?
+        """,
+        (item.firmware_id, item.prompt_no),
+    ).fetchone()
+    if not firmware["enabled"]:
+        preference = config["lang"] if config is not None else None
+        return (
+            pack.ItemSpec(item.firmware_id, item.prompt_no, preference or "", ()),
+            [],
+            [
+                _pack_rejection(
+                    item.firmware_id, item.prompt_no, preference, "firmware_disabled"
+                )
+            ],
+            preference,
+        )
+    if config is None:
+        return (
+            pack.ItemSpec(item.firmware_id, item.prompt_no, "", ()),
+            [],
+            [
+                _pack_rejection(
+                    item.firmware_id, item.prompt_no, None, "prompt_not_configured"
+                )
+            ],
+            None,
+        )
+    preference = config["lang"]
+    declared = json.loads(config["variables_json"])
+
+    allowed = pack.LANG_FALLBACK[preference]
+    spec_preference = preference
+    candidates: list[pack.Candidate] = []
+    rows_by_id: dict[int, sqlite3.Row] = {}
+    if approved:
+        placeholders = ", ".join("?" for _ in approved)
+        rows = conn.execute(
+            f"SELECT * FROM templates WHERE id IN ({placeholders})", approved
+        ).fetchall()
+        rows_by_id = {row["id"]: row for row in rows}
+    for template_id in approved:
+        row = rows_by_id.get(template_id)
+        if row is None:
+            reasons.append(
+                _pack_rejection(
+                    item.firmware_id,
+                    item.prompt_no,
+                    preference,
+                    "template_not_found",
+                    template_id,
+                )
+            )
+            continue
+        if row["status"] != "published":
+            reasons.append(
+                _pack_rejection(
+                    item.firmware_id,
+                    item.prompt_no,
+                    preference,
+                    "template_not_published",
+                    template_id,
+                )
+            )
+            continue
+        if row["prompt_no"] != item.prompt_no:
+            reasons.append(
+                _pack_rejection(
+                    item.firmware_id,
+                    item.prompt_no,
+                    preference,
+                    "template_prompt_mismatch",
+                    template_id,
+                )
+            )
+            continue
+        candidate = pack.Candidate(
+            template_id=row["id"],
+            prompt_no=row["prompt_no"],
+            lang=row["lang"],
+            content=row["content"],
+            variables=tuple(json.loads(row["variables_json"])),
+            publish_seq=row["publish_seq"],
+        )
+        if not set(candidate.variables) <= set(declared):
+            reasons.append(
+                _pack_rejection(
+                    item.firmware_id,
+                    item.prompt_no,
+                    preference,
+                    "variables_unfillable",
+                    template_id,
+                )
+            )
+            continue
+        if candidate.lang not in allowed:
+            reasons.append(
+                _pack_rejection(
+                    item.firmware_id,
+                    item.prompt_no,
+                    preference,
+                    "language_not_allowed",
+                    template_id,
+                )
+            )
+            continue
+        candidates.append(candidate)
+
+    spec = pack.ItemSpec(
+        firmware_id=item.firmware_id,
+        prompt_no=item.prompt_no,
+        preference=spec_preference,
+        variables=tuple(sorted(set(declared))),
+    )
+    candidates = [c for c in candidates if pack.is_eligible(c, spec)]
+    # Deterministic option order: preferred language first, then smallest
+    # bodies first, then newest publish, then id.
+    candidates.sort(
+        key=lambda c: (c.lang != spec.preference, c.body_bytes, -c.publish_seq, c.template_id)
+    )
+    return spec, candidates, reasons, preference
+
+
+def create_pack(db_path: str, payload: PackCreate) -> dict[str, Any]:
+    """Assemble a pack from one catalogue snapshot; write nothing."""
+    with read_tx(db_path) as conn:
+        specs: list[pack.ItemSpec] = []
+        options: list[list[pack.Candidate]] = []
+        skipped: list[dict[str, Any]] = []
+        missing: list[dict[str, Any]] = []
+
+        for item in payload.items:
+            spec, candidates, reasons, preference = _resolve_pack_item(conn, item)
+            if not candidates:
+                missing.append(
+                    _item_rejection(
+                        item.firmware_id, item.prompt_no, preference, reasons
+                    )
+                )
+                continue
+            specs.append(spec)
+            options.append(candidates)
+            skipped.extend(reasons)
+
+        if missing:
+            raise ApiError(
+                409,
+                "pack_missing_sentences",
+                "pack not built: some items have no usable template",
+                missing=missing,
+            )
+
+        result = pack.solve(specs, options, payload.byte_limit)
+        if result.selection is None:
+            raise ApiError(
+                409,
+                "pack_too_large",
+                "pack not built: the required sentences exceed the byte limit",
+                byte_limit=payload.byte_limit,
+                required_bytes=result.required_bytes,
+            )
+
+        now = utcnow()
+        pack_id = f"pack-{now[:10].replace('-', '')}-{secrets.token_hex(6)}"
+        document = pack.build_document(
+            pack_id=pack_id,
+            created_at=now,
+            byte_limit=payload.byte_limit,
+            items=specs,
+            selection=result.selection,
+        )
+        document["warnings"]["skipped"] = skipped
+        return document
+
+
+def play_pack(
+    payload: Any,
+) -> dict[str, Any]:
+    """Render from the submitted pack alone; the catalogue is never read."""
+    try:
+        return pack.play(
+            payload.pack,
+            payload.firmware_id,
+            payload.prompt_no,
+            payload.variables,
+        )
+    except pack.PackItemNotFound as exc:
+        raise ApiError(
+            404,
+            "pack_item_not_found",
+            str(exc),
+            firmware_id=exc.firmware_id,
+            prompt_no=exc.prompt_no,
+        )
+    except pack.MissingVariables as exc:
+        raise ApiError(
+            422,
+            "missing_variables",
+            str(exc),
+            missing_variables=exc.names,
+        )
+    except pack.InvalidVariableValue as exc:
+        raise ApiError(
+            422,
+            "invalid_variable_value",
+            str(exc),
+        )
+    except pack.PackDocumentError as exc:
+        raise ApiError(422, "invalid_pack_document", str(exc))

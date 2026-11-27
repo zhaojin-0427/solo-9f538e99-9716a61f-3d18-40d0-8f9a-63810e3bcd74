@@ -93,3 +93,54 @@ echo
 echo "== withdrawing the last template for P-101 is refused =="
 code=$(status_of -X POST "$BASE/api/templates/$zh_id/withdraw")
 echo "status $code"; cat /tmp/demo-body; echo
+
+echo
+echo "== offline pack: same sentence body stored once for two firmwares =="
+echo "   fw-1.8.1 and fw-2.4.0 both play P-103 (en)"
+shared=$(curl -fsS -X POST "$BASE/api/templates" -H 'content-type: application/json' \
+  -d '{"prompt_no":"P-103","lang":"en","content":"Please mind your step."}')
+shared_id=$(echo "$shared" | json "d['id']")
+curl -fsS -X POST "$BASE/api/templates/$shared_id/publish" >/dev/null
+for fw in fw-1.8.1 fw-2.4.0; do
+  curl -fsS -X POST "$BASE/api/firmwares" -H 'content-type: application/json' \
+    -d "{\"firmware_id\":\"$fw\",\"name\":\"Hall $fw\"}" >/dev/null
+  curl -fsS -X PUT "$BASE/api/firmwares/$fw/enable" -H 'content-type: application/json' \
+    -d '{"prompts":[{"prompt_no":"P-103","lang":"en","variables":[]}]}' >/dev/null
+done
+
+# The body is 22 UTF-8 bytes; two separate copies would need 44, so this
+# pack only fits the limit because the shared sentence is stored once.
+pack=$(curl -fsS -X POST "$BASE/api/packs" -H 'content-type: application/json' \
+  -d "{\"byte_limit\":22,\"items\":[
+        {\"firmware_id\":\"fw-1.8.1\",\"prompt_no\":\"P-103\",\"template_ids\":[$shared_id]},
+        {\"firmware_id\":\"fw-2.4.0\",\"prompt_no\":\"P-103\",\"template_ids\":[$shared_id]}
+      ]}")
+echo "$pack" | json "{'byte_size': d['byte_size'], 'item_count': d['item_count'], 'contents': len(d['contents'])}"
+echo "$pack" > /tmp/demo-pack.json
+
+echo "-- now change the catalogue: edit the template, then withdraw it"
+backup=$(curl -fsS -X POST "$BASE/api/templates" -H 'content-type: application/json' \
+  -d '{"prompt_no":"P-103","lang":"en","content":"Watch your step."}')
+backup_id=$(echo "$backup" | json "d['id']")
+curl -fsS -X POST "$BASE/api/templates/$backup_id/publish" >/dev/null
+curl -fsS -X PATCH "$BASE/api/templates/$shared_id" -H 'content-type: application/json' \
+  -d '{"content":"Completely different words."}' >/dev/null
+curl -fsS -X POST "$BASE/api/templates/$shared_id/withdraw" >/dev/null
+echo "-- replaying the old pack still fills the original sentence:"
+python3 - "$BASE" <<'PY'
+import json, sys, urllib.request
+pack = json.load(open("/tmp/demo-pack.json"))
+body = json.dumps({
+    "pack": pack,
+    "firmware_id": "fw-1.8.1",
+    "prompt_no": "P-103",
+    "variables": {},
+}).encode()
+request = urllib.request.Request(
+    sys.argv[1] + "/api/packs/play",
+    data=body,
+    headers={"content-type": "application/json"},
+)
+with urllib.request.urlopen(request) as response:
+    print(response.read().decode())
+PY

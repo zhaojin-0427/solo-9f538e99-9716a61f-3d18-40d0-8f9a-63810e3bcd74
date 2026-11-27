@@ -198,15 +198,217 @@ class PlaybackOut(BaseModel):
     text: str
 
 
+class ErrorOut(BaseModel):
+    code: str
+    message: str
+
+
+# ---------------------------------------------------------------------------
+# Offline packs
+# ---------------------------------------------------------------------------
+
+PACK_MIN_ITEMS = 1
+PACK_MAX_ITEMS = 8
+PACK_MIN_TEMPLATES = 1
+PACK_MAX_TEMPLATES = 4
+
+
+class PackItemIn(BaseModel):
+    firmware_id: str
+    prompt_no: PromptNo
+    template_ids: list[int] = Field(min_length=PACK_MIN_TEMPLATES, max_length=PACK_MAX_TEMPLATES)
+
+    model_config = ConfigDict(
+        json_schema_extra={
+            "example": {
+                "firmware_id": "fw-2.3.0",
+                "prompt_no": "P-101",
+                "template_ids": [1, 2],
+            }
+        }
+    )
+
+    @field_validator("firmware_id")
+    @classmethod
+    def _validate_firmware_id(cls, value: str) -> str:
+        return _check_identifier(value, label="firmware_id")
+
+    @field_validator("prompt_no")
+    @classmethod
+    def _validate_prompt_no(cls, value: str) -> str:
+        return _check_identifier(value, label="prompt_no")
+
+    @field_validator("template_ids")
+    @classmethod
+    def _validate_template_ids(cls, value: list[int]) -> list[int]:
+        if len(set(value)) != len(value):
+            raise ValueError("template_ids must be unique within an item")
+        if any(template_id < 1 for template_id in value):
+            raise ValueError("template_ids must be positive")
+        return value
+
+
+class PackCreate(BaseModel):
+    byte_limit: int = Field(
+        ge=1,
+        le=100_000_000,
+        description="Maximum total size of the distinct sentence bodies, in UTF-8 bytes.",
+    )
+    items: list[PackItemIn] = Field(
+        min_length=PACK_MIN_ITEMS, max_length=PACK_MAX_ITEMS
+    )
+
+    model_config = ConfigDict(
+        json_schema_extra={
+            "example": {
+                "byte_limit": 120,
+                "items": [
+                    {
+                        "firmware_id": "fw-2.3.0",
+                        "prompt_no": "P-101",
+                        "template_ids": [1, 2],
+                    },
+                    {
+                        "firmware_id": "fw-1.8.0",
+                        "prompt_no": "P-101",
+                        "template_ids": [1],
+                    },
+                ],
+            }
+        }
+    )
+
+    @model_validator(mode="after")
+    def _unique_firmware_prompt(self) -> "PackCreate":
+        keys = [(item.firmware_id, item.prompt_no) for item in self.items]
+        if len(set(keys)) != len(keys):
+            raise ValueError(
+                "the same firmware and prompt number may appear only once per pack"
+            )
+        return self
+
+
+class PackContentOut(BaseModel):
+    ref: str
+    text: str
+    byte_size: int
+    template_ids: list[int]
+    langs: list[str]
+    prompt_nos: list[str]
+
+
+class PackItemOut(BaseModel):
+    firmware_id: str
+    prompt_no: str
+    preference_lang: str
+    lang: str
+    fallback: bool
+    template_id: int
+    variables: list[str]
+    content_ref: str
+
+
+class PackFallbackOut(BaseModel):
+    firmware_id: str
+    prompt_no: str
+    preference_lang: str
+    used_lang: str
+
+
+class PackRejection(BaseModel):
+    template_id: int | None
+    reason: str
+    message: str
+    firmware_id: str
+    prompt_no: str
+    preference_lang: str | None
+
+
+class PackWarningsOut(BaseModel):
+    fallbacks: list[PackFallbackOut]
+    skipped: list["PackRejection"] = Field(default_factory=list)
+
+
+class PackOut(BaseModel):
+    pack_id: str
+    format_version: int
+    created_at: str
+    byte_limit: int
+    byte_size: int
+    item_count: int
+    preferred_count: int
+    items: list[PackItemOut]
+    contents: list[PackContentOut]
+    warnings: PackWarningsOut
+
+
+class PackMissingItem(BaseModel):
+    firmware_id: str
+    prompt_no: str
+    preference_lang: str | None
+    reasons: list["PackRejection"]
+
+
+class PackBuildErrorOut(ErrorOut):
+    """Union of the two 409 bodies; only one set of fields is present."""
+
+    missing: list[PackMissingItem] | None = None
+    byte_limit: int | None = None
+    required_bytes: int | None = None
+
+
+class PackPlayIn(BaseModel):
+    pack: dict[str, Any]
+    firmware_id: str
+    prompt_no: PromptNo
+    variables: dict[str, Any] = Field(default_factory=dict)
+
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={
+            "example": {
+                "pack": {"format_version": 1, "items": [], "contents": []},
+                "firmware_id": "fw-2.3.0",
+                "prompt_no": "P-101",
+                "variables": {"地点": "north gate", "时间": "10:00"},
+            }
+        },
+    )
+
+    @field_validator("firmware_id")
+    @classmethod
+    def _validate_firmware_id(cls, value: str) -> str:
+        return _check_identifier(value, label="firmware_id")
+
+    @field_validator("prompt_no")
+    @classmethod
+    def _validate_prompt_no(cls, value: str) -> str:
+        return _check_identifier(value, label="prompt_no")
+
+    @field_validator("variables")
+    @classmethod
+    def _check_names(cls, value: dict[str, Any]) -> dict[str, Any]:
+        for name in value:
+            _check_variable_name(name)
+        return value
+
+
+class PackPlaybackOut(BaseModel):
+    pack_id: str | None
+    firmware_id: str
+    prompt_no: str
+    requested_lang: str | None
+    used_lang: str | None
+    fallback: bool
+    template_id: int | None
+    content_ref: str
+    text: str
+
+
 class MissingPrompt(BaseModel):
     firmware_id: str
     prompt_no: str
     lang: str
-
-
-class ErrorOut(BaseModel):
-    code: str
-    message: str
 
 
 class MissingErrorOut(ErrorOut):

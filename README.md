@@ -82,11 +82,52 @@ all declared by the firmware. Then:
 | `POST` | `/api/firmwares/{id}/disable` | Take out of service |
 | `GET` | `/api/firmwares/{id}/missing` | Audit unplayable prompts |
 | `POST` | `/api/firmwares/{id}/prompts/{prompt_no}/play` | Render a sentence |
+| `POST` | `/api/packs` | Build an offline pack from one snapshot |
+| `POST` | `/api/packs/play` | Render from a submitted pack alone |
 | `GET` | `/api/health` | Liveness |
 
 Errors are `{"code", "message", ...}`; supply conflicts carry a `missing`
 array. Playback responses include `used_lang`, `fallback`, `template_id`, and
 the rendered `text`; a fallback also sets `X-Prompt-Fallback: en->zh`.
+
+## Offline packs
+
+An offline pack is a self-contained JSON document for devices with no network.
+
+`POST /api/packs` takes a `byte_limit` and **1–8 must-play items**. Each item
+names one **in-use (enabled)** firmware, a prompt number, and **1–4 approved
+template ids**; the same firmware + prompt number appears at most once. The
+whole pack is resolved in a single read snapshot of the committed catalogue.
+
+Selection, per item, from its approved ids only:
+
+1. The template must be **published**, belong to that prompt number, and need
+   only variables the firmware declares.
+2. An English-preferred item (the language configured on its firmware) may
+   use an English or Chinese template. A Chinese-preferred item uses only
+   Chinese.
+3. Among the combinations that fit `byte_limit`, keep the **most items on the
+   firmware's preferred language**; break a tie with the **fewest bytes**.
+
+Bytes are counted over **distinct sentence bodies** in UTF-8: identical
+`content` is stored and counted once, while each item keeps its own language
+and variable declaration. The response carries `byte_size`, `item_count`,
+`preferred_count`, the chosen `items`, deduplicated `contents`, and a
+`warnings` block: `fallbacks` lists items served in Chinese where English was
+preferred, and `skipped` lists approved ids that were rejected while another
+approved id still filled the item.
+
+Nothing is written to the catalogue. If an item has no usable template the
+response is `409 pack_missing_sentences` listing each affected item with the
+reason for every rejected id; if even the cheapest combination exceeds the
+limit it is `409 pack_too_large` with `required_bytes`. Neither returns a pack.
+
+`POST /api/packs/play` takes the pack JSON, a firmware id, a prompt number and
+variable values, and renders **only from the pack document** — the catalogue is
+never consulted. It reports the actual `used_lang` (and `fallback`). A later
+edit, withdrawal or firmware reconfiguration therefore cannot change an
+existing pack.
+
 
 ## Demo script
 
@@ -94,4 +135,6 @@ the rendered `text`; a fallback also sets `X-Prompt-Fallback: en->zh`.
 fallback when the English template needs a variable the firmware lacks, a
 refused enable listing two missing prompts, a refused withdraw listing the
 affected firmware, a replacement template making the withdraw possible, and a
-refused withdrawal of the last template.
+refused withdrawal of the last template. It then builds a pack where two items
+fit only because they share one sentence body, and replays it after the source
+templates have been edited and withdrawn.
